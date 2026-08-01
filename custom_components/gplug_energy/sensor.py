@@ -117,10 +117,7 @@ class GPlugEnergySensor(SensorEntity):
 
     @property
     def native_value(self) -> float | str | None:
-        value = self._runtime.get_value(self._description.key)
-        if isinstance(value, float) and self._description.precision is not None:
-            return round(value, self._description.precision)
-        return value
+        return self._runtime.get_value(self._description.key)
 
     @property
     def last_reset(self) -> datetime | None:

@@ -1,4 +1,4 @@
-# gPlug Energy Cockpit 0.3.3
+# gPlug Energy Cockpit 0.3.16
 
 <p align="center">
   <img src="custom_components/gplug_energy/brand/icon@2x.png" width="180" alt="gPlug Energy Cockpit logo">
@@ -21,6 +21,8 @@ Tasmota, MQTT, AMSreader, or another gPlug integration.
 - signed net power or separate import/export power inputs
 - total and tariff energy meters
 - daily import/export, cost, remuneration, and peak power
+- persistent 24-hour net-power history with 10-minute samples
+- peak-of-day value and timestamp retained across dashboard reloads
 - per-phase voltage/current, frequency, and voltage imbalance
 - optional inverter grid-power comparison
 - adaptive bundled dashboard card
@@ -88,7 +90,7 @@ For Lovelace YAML mode, register the resource first:
 ```yaml
 lovelace:
   resources:
-    - url: /gplug_energy/gplug-energy-card.js?v=0.3.3
+    - url: /gplug_energy/gplug-energy-card.js?v=0.3.16
       type: module
 ```
 
