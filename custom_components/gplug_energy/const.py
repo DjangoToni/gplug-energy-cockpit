@@ -2,7 +2,7 @@
 
 DOMAIN = "gplug_energy"
 NAME = "gPlug Energy Cockpit"
-VERSION = "0.3.3"
+VERSION = "0.3.16"
 
 CONF_NAME = "name"
 CONF_SOURCE_DEVICE = "source_device"

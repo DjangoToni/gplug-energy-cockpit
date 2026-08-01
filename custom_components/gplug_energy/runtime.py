@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
@@ -46,6 +46,9 @@ from .const import (
 )
 
 Listener = Callable[[], None]
+POWER_HISTORY_INTERVAL = timedelta(minutes=10)
+POWER_HISTORY_RETENTION = timedelta(hours=24)
+POWER_HISTORY_MAX_POINTS = 144
 
 
 class GPlugEnergyRuntime:
@@ -62,6 +65,10 @@ class GPlugEnergyRuntime:
         self.integrated_export_kwh = 0.0
         self.peak_import_w = 0.0
         self.peak_export_w = 0.0
+        self.peak_import_at: str | None = None
+        self.peak_export_at: str | None = None
+        self.power_history: list[dict[str, float | int]] = []
+        self._last_power_history_at: datetime | None = None
         self._last_integrated: datetime | None = None
         self._listeners: list[Listener] = []
         self._unsubscribers: list[Callable[[], None]] = []
@@ -69,6 +76,8 @@ class GPlugEnergyRuntime:
 
     async def async_setup(self) -> None:
         stored = await self._store.async_load()
+        if stored:
+            self._restore_power_history(stored.get("power_history_24h"))
         if stored and stored.get("day") == self.day:
             stored_import_entity = stored.get("import_energy_entity", self.config.get(CONF_IMPORT_ENERGY))
             stored_export_entity = stored.get("export_energy_entity", self.config.get(CONF_EXPORT_ENERGY))
@@ -80,6 +89,15 @@ class GPlugEnergyRuntime:
             self.integrated_export_kwh = float(stored.get("integrated_export_kwh", 0))
             self.peak_import_w = float(stored.get("peak_import_w", 0))
             self.peak_export_w = float(stored.get("peak_export_w", 0))
+            self.peak_import_at = stored.get("peak_import_at")
+            self.peak_export_at = stored.get("peak_export_at")
+            # Older stored daily peaks have no timestamp. Restart their
+            # tracking from the current reading so every displayed peak has a
+            # truthful "reached at" value.
+            if self.peak_import_w > 0 and not self.peak_import_at:
+                self.peak_import_w = 0.0
+            if self.peak_export_w > 0 and not self.peak_export_at:
+                self.peak_export_w = 0.0
         self._ensure_baselines()
         self._last_integrated = dt_util.utcnow()
         entity_ids = [self.config[key] for key in ENTITY_CONFIG_KEYS if self.config.get(key)]
@@ -90,7 +108,10 @@ class GPlugEnergyRuntime:
         self._unsubscribers.append(
             async_track_time_interval(self.hass, self._handle_timer, timedelta(seconds=10))
         )
-        self._update_peaks()
+        peaks_changed = self._update_peaks()
+        history_changed = self._capture_power_history()
+        if peaks_changed or history_changed:
+            self._schedule_save()
 
     async def async_unload(self) -> None:
         for unsubscribe in self._unsubscribers:
@@ -111,17 +132,23 @@ class GPlugEnergyRuntime:
 
     @callback
     def _handle_source_update(self, event: Event) -> None:
+        previous_day = self.day
         self._reset_day_if_needed()
-        self._update_peaks()
-        self._schedule_save()
+        peaks_changed = self._update_peaks()
+        history_changed = self._capture_power_history()
+        if self.day != previous_day or peaks_changed or history_changed:
+            self._schedule_save()
         self._notify()
 
     @callback
     def _handle_timer(self, now: datetime) -> None:
+        previous_day = self.day
         self._reset_day_if_needed()
         self._integrate_power(dt_util.utcnow())
-        self._update_peaks()
-        self._schedule_save()
+        peaks_changed = self._update_peaks()
+        history_changed = self._capture_power_history()
+        if self.day != previous_day or peaks_changed or history_changed:
+            self._schedule_save()
         self._notify()
 
     def power(self, key: str) -> float | None:
@@ -267,11 +294,19 @@ class GPlugEnergyRuntime:
         return value is not None and value != "unavailable"
 
     def attributes(self, metric_key: str) -> dict[str, Any]:
-        return {
+        attributes = {
             "cockpit_group_id": self.entry.entry_id,
             "metric_key": metric_key,
             "source_device": self.config.get("source_device"),
         }
+        if metric_key == "peak_import_today":
+            attributes["reached_at"] = self.peak_import_at
+        elif metric_key == "peak_export_today":
+            attributes["reached_at"] = self.peak_export_at
+        elif metric_key == "meter_status":
+            attributes["history_24h"] = [dict(sample) for sample in self.power_history]
+            attributes["history_interval_minutes"] = 10
+        return attributes
 
     def _state_for(self, key: str) -> State | None:
         entity_id = self.config.get(key)
@@ -313,9 +348,68 @@ class GPlugEnergyRuntime:
         if self.energy(CONF_EXPORT_ENERGY) is None:
             self.integrated_export_kwh += (self.export_power() or 0.0) * hours / 1000
 
-    def _update_peaks(self) -> None:
-        self.peak_import_w = max(self.peak_import_w, self.import_power() or 0.0)
-        self.peak_export_w = max(self.peak_export_w, self.export_power() or 0.0)
+    def _update_peaks(self) -> bool:
+        import_power = self.import_power() or 0.0
+        export_power = self.export_power() or 0.0
+        now = dt_util.now().isoformat()
+        changed = False
+        if import_power > self.peak_import_w:
+            self.peak_import_w = import_power
+            self.peak_import_at = now
+            changed = True
+        if export_power > self.peak_export_w:
+            self.peak_export_w = export_power
+            self.peak_export_at = now
+            changed = True
+        return changed
+
+    def _restore_power_history(self, stored_history: Any) -> None:
+        if not isinstance(stored_history, list):
+            return
+        now = dt_util.utcnow()
+        cutoff_ms = int((now - POWER_HISTORY_RETENTION).timestamp() * 1000)
+        now_ms = int(now.timestamp() * 1000)
+        restored: list[dict[str, float | int]] = []
+        for sample in stored_history:
+            if not isinstance(sample, dict):
+                continue
+            try:
+                value = float(sample["value"])
+                timestamp = int(sample["time"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if cutoff_ms <= timestamp <= now_ms:
+                restored.append({"value": value, "time": timestamp})
+        restored.sort(key=lambda sample: sample["time"])
+        self.power_history = restored[-POWER_HISTORY_MAX_POINTS:]
+        if self.power_history:
+            self._last_power_history_at = datetime.fromtimestamp(
+                self.power_history[-1]["time"] / 1000,
+                tz=timezone.utc,
+            )
+
+    def _capture_power_history(self) -> bool:
+        now = dt_util.utcnow()
+        cutoff_ms = int((now - POWER_HISTORY_RETENTION).timestamp() * 1000)
+        previous_length = len(self.power_history)
+        self.power_history = [
+            sample for sample in self.power_history if sample["time"] >= cutoff_ms
+        ]
+        pruned = len(self.power_history) != previous_length
+        if (
+            self._last_power_history_at is not None
+            and now - self._last_power_history_at < POWER_HISTORY_INTERVAL
+        ):
+            return pruned
+        value = self.net_power()
+        if value is None:
+            return pruned
+        self.power_history.append(
+            {"value": float(value), "time": int(now.timestamp() * 1000)}
+        )
+        self.power_history = self.power_history[-POWER_HISTORY_MAX_POINTS:]
+        self._last_power_history_at = now
+        return True
 
     def _reset_day_if_needed(self) -> None:
         today = dt_util.now().date().isoformat()
@@ -328,6 +422,8 @@ class GPlugEnergyRuntime:
         self.integrated_export_kwh = 0.0
         self.peak_import_w = 0.0
         self.peak_export_w = 0.0
+        self.peak_import_at = None
+        self.peak_export_at = None
         self._last_integrated = dt_util.utcnow()
 
     def _storage_data(self) -> dict[str, Any]:
@@ -339,6 +435,9 @@ class GPlugEnergyRuntime:
             "integrated_export_kwh": self.integrated_export_kwh,
             "peak_import_w": self.peak_import_w,
             "peak_export_w": self.peak_export_w,
+            "peak_import_at": self.peak_import_at,
+            "peak_export_at": self.peak_export_at,
+            "power_history_24h": self.power_history,
             "import_energy_entity": self.config.get(CONF_IMPORT_ENERGY),
             "export_energy_entity": self.config.get(CONF_EXPORT_ENERGY),
         }
